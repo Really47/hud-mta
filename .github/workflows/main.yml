@@ -6,38 +6,46 @@ on:
 jobs:
   secure-rdp:
     runs-on: windows-latest
-    timeout-minutes: 3600
+    timeout-minutes: 360
 
     steps:
-      - name: Configure Core RDP Settings
+      - name: Configure Lightweight RDP & Performance
         run: |
-          # Enable Remote Desktop and disable Network Level Authentication (if needed)
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-                             -Name "fDenyTSConnections" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "UserAuthentication" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "SecurityLayer" -Value 0 -Force
+          # تفعيل RDP وإلغاء تعقيد المصادقة
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
 
-          # Remove any existing rule with the same name to avoid duplication
-          netsh advfirewall firewall delete rule name="RDP-Tailscale"
-          
-          # For testing, allow any incoming connection on port 3389
-          netsh advfirewall firewall add rule name="RDP-Tailscale" `
-            dir=in action=allow protocol=TCP localport=3389
+          # تفعيل ضغط البيانات والسماح ببروتوكول UDP + TCP لتسريع الاستجابة
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "fEnableCompression" -Value 1 -Force
+          $tsPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          if (-not (Test-Path $tsPolicy)) { New-Item -Path $tsPolicy -Force | Out-Null }
+          Set-ItemProperty -Path $tsPolicy -Name "SelectTransport" -Value 0 -Force        # 0 = TCP + UDP
+          Set-ItemProperty -Path $tsPolicy -Name "ColorDepth" -Value 3 -Force             # 3 = 16-bit (خفيف جداً)
+          Set-ItemProperty -Path $tsPolicy -Name "fDisableWallpaper" -Value 1 -Force      # إخفاء الخلفية
+          Set-ItemProperty -Path $tsPolicy -Name "fDisableCpm" -Value 1 -Force            # تعطيل الطابعات
+          Set-ItemProperty -Path $tsPolicy -Name "fDisableLPT" -Value 1 -Force
+          Set-ItemProperty -Path $tsPolicy -Name "fDisableCcm" -Value 1 -Force
 
-          # (Optional) Restart the Remote Desktop service to ensure changes take effect
+          # تقليل التأثيرات البصرية لويندوز لتحسين الأداء
+          Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' -Name "VisualFXSetting" -Value 2 -Force -ErrorAction SilentlyContinue
+          powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
+
+          # فتح المنفذ 3389 لكل من TCP و UDP في الجدار الناري
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null
+          netsh advfirewall firewall add rule name="RDP-Tailscale-TCP" dir=in action=allow protocol=TCP localport=3389
+          netsh advfirewall firewall add rule name="RDP-Tailscale-UDP" dir=in action=allow protocol=UDP localport=3389
+
           Restart-Service -Name TermService -Force
 
       - name: Create RDP User with Secure Password
         run: |
           Add-Type -AssemblyName System.Security
           $charSet = @{
-              Upper   = [char[]](65..90)      # A-Z
-              Lower   = [char[]](97..122)     # a-z
-              Number  = [char[]](48..57)      # 0-9
-              Special = ([char[]](33..47) + [char[]](58..64) +
-                         [char[]](91..96) + [char[]](123..126)) # Special characters
+              Upper   = [char[]](65..90)
+              Lower   = [char[]](97..122)
+              Number  = [char[]](48..57)
+              Special = ([char[]](33..47) + [char[]](58..64) + [char[]](91..96) + [char[]](123..126))
           }
           $rawPassword = @()
           $rawPassword += $charSet.Upper | Get-Random -Count 4
@@ -46,32 +54,112 @@ jobs:
           $rawPassword += $charSet.Special | Get-Random -Count 4
           $password = -join ($rawPassword | Sort-Object { Get-Random })
           $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
           New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
           Add-LocalGroupMember -Group "Administrators" -Member "RDP"
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
-          
+
           echo "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
-          
+
           if (-not (Get-LocalUser -Name "RDP")) {
               Write-Error "User creation failed"
               exit 1
           }
 
+      - name: Setup Top-Right Countdown Timer
+        run: |
+          $maxMinutes = 360
+          $endTime = (Get-Date).AddMinutes($maxMinutes)
+
+          $timerDir = "C:\ProgramData\RDP-Timer"
+          New-Item -ItemType Directory -Path $timerDir -Force | Out-Null
+          $endTime.ToString("o") | Out-File "$timerDir\endtime.txt" -Encoding utf8
+
+          $psScript = @'
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+
+          $endTimeStr = Get-Content "C:\ProgramData\RDP-Timer\endtime.txt" -Raw
+          $endTime = [DateTime]::Parse($endTimeStr.Trim())
+
+          $form = New-Object System.Windows.Forms.Form
+          $form.FormBorderStyle = 'None'
+          $form.TopMost = $true
+          $form.ShowInTaskbar = $false
+          $form.StartPosition = 'Manual'
+          $form.Size = New-Object System.Drawing.Size(155, 36)
+          $form.BackColor = [System.Drawing.Color]::FromArgb(24, 24, 27)
+          $form.Opacity = 0.88
+
+          $screen = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+          $form.Location = New-Object System.Drawing.Point(($screen.Right - $form.Width - 15), 15)
+
+          $label = New-Object System.Windows.Forms.Label
+          $label.Dock = 'Fill'
+          $label.TextAlign = 'MiddleCenter'
+          $label.Font = New-Object System.Drawing.Font("Consolas", 12, [System.Drawing.FontStyle]::Bold)
+          $label.ForeColor = [System.Drawing.Color]::White
+          $form.Controls.Add($label)
+
+          # إمكانية سحب العداد بالماوس إذا أردت تغيير مكانه
+          $dragging = $false
+          $dragStart = [System.Drawing.Point]::Empty
+          $label.Add_MouseDown({
+              if ($_.Button -eq 'Left') {
+                  $script:dragging = $true
+                  $script:dragStart = New-Object System.Drawing.Point($_.X, $_.Y)
+              }
+          })
+          $label.Add_MouseMove({
+              if ($script:dragging) {
+                  $p = $form.PointToScreen([System.Drawing.Point]::new($_.X, $_.Y))
+                  $form.Location = [System.Drawing.Point]::new($p.X - $script:dragStart.X, $p.Y - $script:dragStart.Y)
+              }
+          })
+          $label.Add_MouseUp({ $script:dragging = $false })
+
+          $timer = New-Object System.Windows.Forms.Timer
+          $timer.Interval = 1000
+          $timer.Add_Tick({
+              $rem = $endTime - (Get-Date)
+              if ($rem.TotalSeconds -le 0) {
+                  $label.Text = "00:00:00 !"
+                  $label.ForeColor = [System.Drawing.Color]::Red
+                  $timer.Stop()
+              } else {
+                  $label.Text = ("{0:D2}:{1:D2}:{2:D2}" -f [int][Math]::Floor($rem.TotalHours), $rem.Minutes, $rem.Seconds)
+                  if ($rem.TotalMinutes -le 10) {
+                      $label.ForeColor = [System.Drawing.Color]::FromArgb(255, 85, 85)
+                  } elseif ($rem.TotalMinutes -le 30) {
+                      $label.ForeColor = [System.Drawing.Color]::FromArgb(255, 193, 7)
+                  } else {
+                      $label.ForeColor = [System.Drawing.Color]::White
+                  }
+              }
+          })
+          $timer.Start()
+          [void]$form.ShowDialog()
+          '@
+
+          $psScript | Out-File "$timerDir\timer.ps1" -Encoding utf8
+
+          # تشغيل العداد تلقائياً بالخلفية عند تسجيل الدخول للـ RDP بدون نافذة سوداء
+          $startupDir = "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup"
+          $vbsContent = 'CreateObject("WScript.Shell").Run "powershell.exe -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\ProgramData\RDP-Timer\timer.ps1", 0, False'
+          $vbsContent | Out-File "$startupDir\RDP-Timer.vbs" -Encoding ascii
+
       - name: Install Tailscale
         run: |
           $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
           $installerPath = "$env:TEMP\tailscale.msi"
-          
           Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
           Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
           Remove-Item $installerPath -Force
 
       - name: Establish Tailscale Connection
         run: |
-          # Bring up Tailscale with the provided auth key and set a unique hostname
           & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
-          
-          # Wait for Tailscale to assign an IP
+
           $tsIP = $null
           $retries = 0
           while (-not $tsIP -and $retries -lt 10) {
@@ -79,18 +167,16 @@ jobs:
               Start-Sleep -Seconds 5
               $retries++
           }
-          
+
           if (-not $tsIP) {
               Write-Error "Tailscale IP not assigned. Exiting."
               exit 1
           }
           echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
-      
+
       - name: Verify RDP Accessibility
         run: |
           Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-          
-          # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389
           $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
           if (-not $testResult.TcpTestSucceeded) {
               Write-Error "TCP connection to RDP port 3389 failed"
@@ -103,11 +189,10 @@ jobs:
           Write-Host "`n=== RDP ACCESS ==="
           Write-Host "Address: $env:TAILSCALE_IP"
           Write-Host "Username: RDP"
-          Write-Host "Password: $(echo $env:RDP_CREDS)"
+          Write-Host "Password: $env:RDP_CREDS"
           Write-Host "==================`n"
-          
-          # Keep runner active indefinitely (or until manually cancelled)
+
           while ($true) {
-              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
+              Write-Host "[$(Get-Date)] RDP Active"
               Start-Sleep -Seconds 300
           }
